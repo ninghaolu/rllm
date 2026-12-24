@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
 
 from finqa_constants import REACT_SYSTEM_PROMPT_PATH
 from finqa_tools import TOOL_FNS, TOOL_SPECS
@@ -88,7 +92,7 @@ def _exec_tool_call(tc, accessed_tables: list[str]) -> str:
     except Exception as e:
         return f"Error: {name} raised {type(e).__name__}: {e}"
 
-    return _truncate(str(result))
+    return str(result)
 
 
 @rllm.rollout(name="finqa")
@@ -107,8 +111,20 @@ async def finqa_flow(task: Task, config: AgentConfig) -> Episode:
     accessed_tables: list[str] = []
     steps: list[Step] = []
     final_response = ""
+    trace_root = os.environ.get("FINQA_TRACE_DIR")
+    trace = Path(trace_root) / f"{uuid4().hex}.jsonl" if trace_root else None
+
+    def record(event, **payload):
+        if trace is not None:
+            with trace.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(dict(event=event, time=time.time(), **payload), ensure_ascii=False) + "\n")
+
+    record("start", task_id=task.id, question_id=meta.get("question_id"), messages=messages,
+           model=config.model, tools=TOOL_SPECS, sampling=getattr(config, "sampling_params", {}))
+    stop = "turn_limit"
 
     for turn in range(MAX_TURNS):
+        started = time.monotonic()
         try:
             resp = await client.chat.completions.create(
                 model=config.model,
@@ -117,9 +133,13 @@ async def finqa_flow(task: Task, config: AgentConfig) -> Episode:
                 timeout=300,
             )
         except Exception as e:
+            stop = "request_error"
+            record("request_error", turn=turn, error_type=type(e).__name__, status=getattr(e, "status_code", None))
             logger.warning("finqa task %s turn %d: LLM call failed: %s", task.id, turn, e)
             break
 
+        if trace is not None:
+            record("completion", turn=turn, elapsed=time.monotonic() - started, response=resp.model_dump(mode="json"))
         msg = resp.choices[0].message
         content = msg.content or ""
         tool_calls = msg.tool_calls or []
@@ -135,22 +155,29 @@ async def finqa_flow(task: Task, config: AgentConfig) -> Episode:
         )
 
         if not tool_calls:
+            stop = resp.choices[0].finish_reason or "final"
             # Agent stopped calling tools — its message IS the final answer.
             final_response = content
             break
 
         for tc in tool_calls:
-            output = _exec_tool_call(tc, accessed_tables)
+            started = time.monotonic()
+            raw = _exec_tool_call(tc, accessed_tables)
+            output = _truncate(raw)
+            record("tool", turn=turn, id=tc.id, name=tc.function.name, arguments=tc.function.arguments,
+                   raw=raw, observed=output, truncated=output != raw, elapsed=time.monotonic() - started)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": output})
     else:
         # MAX_TURNS exhausted — use the last assistant content as the answer.
         final_response = steps[-1].model_response if steps else ""
 
+    record("end", stop=stop, turns=len(steps), answer=final_response)
     return Episode(
         trajectories=[Trajectory(name="finqa", steps=steps)],
         artifacts={
             "answer": final_response,
             "accessed_tables": accessed_tables,
             "turns": len(steps),
+            **({"trace_file": trace.name, "stop": stop} if trace is not None else {}),
         },
     )
